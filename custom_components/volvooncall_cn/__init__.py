@@ -98,6 +98,12 @@ class VolvoCoordinator(DataUpdateCoordinator):
         )
         self.volvo_api = volvo_api
         self.store_datas = []
+        # Vehicles and their stores live across polls, keyed by VIN. A poll
+        # that fails then leaves the last known values in place, where a
+        # freshly built Vehicle would report its defaults (unlocked, odometer
+        # 0, position 0,0) as if the car had sent them.
+        self._vehicles: dict[str, Vehicle] = {}
+        self._stores: dict[str, VolvoStore] = {}
         # Connection health tracking
         self._consecutive_failures = 0
         self._last_failure_reason = None
@@ -133,30 +139,45 @@ class VolvoCoordinator(DataUpdateCoordinator):
                 await self._retry_with_backoff(self.volvo_api.update_token, max_retries=2)
                 
                 vinVehicleMaps = await self.volvo_api.get_vehicles_vins()
+                if not vinVehicleMaps and self.data:
+                    # A transient empty list would leave every entity without
+                    # its vehicle; keep the vehicles we already have.
+                    raise UpdateFailed("Vehicle list came back empty")
+
                 vehicles = []
-                
+                store_datas = []
+
                 for vin, vehicleInfos in vinVehicleMaps.items():
-                    modelYear = int(vehicleInfos.get("modelYear", 2020))
-                    isAaos = modelYear >= 2022
-                    vehicle = Vehicle(vin, self.volvo_api, isAaos)
-                    
+                    vehicle = self._vehicles.get(vin)
+                    if vehicle is None:
+                        modelYear = int(vehicleInfos.get("modelYear", 2020))
+                        isAaos = modelYear >= 2022
+                        vehicle = Vehicle(vin, self.volvo_api, isAaos)
+                        self._vehicles[vin] = vehicle
+                    else:
+                        # An options update replaces the API object.
+                        vehicle._api = self.volvo_api
+
                     # Try to update, but don't fail completely
                     try:
                         await vehicle.update()
-                        vehicle._consecutive_failures = 0
-                        # Note: _last_successful_update is updated by _save_to_cache() in each parse method
                     except Exception as err:
                         vehicle._consecutive_failures += 1
                         _LOGGER.error(
                             f"Failed to update vehicle {vin} (failure #{vehicle._consecutive_failures}): {err}"
                         )
-                        # Don't raise - continue with cached data
-                    
+                        # Don't raise: the vehicle keeps its last known values
+
                     vehicles.append(vehicle)
 
-                    store_data = VolvoStore(self.hass, vin)
-                    await store_data.load_create_data()
-                    self.store_datas.append(store_data)
+                    store_data = self._stores.get(vin)
+                    if store_data is None:
+                        store_data = VolvoStore(self.hass, vin)
+                        await store_data.load_create_data()
+                        self._stores[vin] = store_data
+                    store_datas.append(store_data)
+
+                self.store_datas = store_datas
 
                 # Track successful update
                 self._consecutive_failures = 0
