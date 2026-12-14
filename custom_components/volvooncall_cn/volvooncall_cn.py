@@ -50,6 +50,35 @@ def isWindowOpen(status) -> bool:
     return status == OpenStatus.OPEN_STATUS_OPEN or status == OpenStatus.OPEN_STATUS_AJAR
 
 
+# Sources that count toward connection_status. engine_status (AAOS only) is
+# left out because its parser cannot succeed yet, and preference only holds
+# the nickname.
+HEALTH_SOURCES = ("exterior", "odometer", "fuel", "availability", "location", "health")
+
+
+class VolvoEmptyResponseError(Exception):
+    """The service answered without usable data."""
+
+
+def first_message(stream, what: str):
+    """Return the first message of a gRPC server stream, or raise if it has none.
+
+    An empty stream used to fall through as a default-constructed message, and
+    its zero values (lock status unspecified, odometer 0, position 0,0) were
+    then published as if the car had reported them.
+    """
+    for message in stream:
+        return message
+    raise VolvoEmptyResponseError(f"{what}: empty response stream")
+
+
+def require_field(message, field: str, what: str):
+    """Raise unless the response carries its payload field."""
+    if not message.HasField(field):
+        raise VolvoEmptyResponseError(f"{what}: response has no {field}")
+    return getattr(message, field)
+
+
 class VehicleAPI(VehicleBaseAPI):
     def __init__(self, session, username, password):
         super(VehicleAPI, self).__init__(session, username, password)
@@ -109,48 +138,39 @@ class VehicleAPI(VehicleBaseAPI):
         stub = FuelServiceStub(self.channel)
         req = GetFuelReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res = GetFuelResp()
-        for res in stub.GetFuel(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            break
-        return res
+        return first_message(
+            stub.GetFuel(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetFuel")
 
     async def get_exterior(self, vin) -> GetExteriorResp:
         stub = ExteriorServiceStub(self.channel)
         req = GetExteriorReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res = GetExteriorResp()
-        for res in stub.GetExterior(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            break
-        return res
+        return first_message(
+            stub.GetExterior(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetExterior")
 
     async def get_health(self, vin) -> GetHealthResp:
         stub = HealthServiceStub(self.channel)
         req = GetHealthReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res = GetHealthResp()
-        for res in stub.GetHealth(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            _LOGGER.debug("get_health resp")
-            _LOGGER.debug(res)
-            break
+        res = first_message(
+            stub.GetHealth(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetHealth")
+        _LOGGER.debug("get_health resp")
+        _LOGGER.debug(res)
         return res
 
     async def get_odometer(self, vin) -> GetOdometerResp:
         stub = OdometerServiceStub(self.channel)
         req = GetOdometerReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res = GetOdometerResp()
-        for res in stub.GetOdometer(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            break
-        return res
+        return first_message(
+            stub.GetOdometer(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetOdometer")
 
     async def get_availability(self, vin) -> GetAvailabilityResp:
         stub = AvailabilityServiceStub(self.channel)
         req = GetAvailabilityReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res = GetAvailabilityResp()
-        for res in stub.GetAvailability(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            break
-        return res
+        return first_message(
+            stub.GetAvailability(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetAvailability")
 
     async def window_control(self, vin, opentype):
         stub = InvocationServiceStub(self.channel)
@@ -169,10 +189,9 @@ class VehicleAPI(VehicleBaseAPI):
         stub = DtlInternetServiceStub(self.lbs_channel)
         req = StreamLastKnownLocationsReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res: StreamLastKnownLocationsResp = StreamLastKnownLocationsResp()
-        for res in stub.StreamLastKnownLocations(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            break
-        return res
+        return first_message(
+            stub.StreamLastKnownLocations(req, metadata=metadata, timeout=TIMEOUT.seconds),
+            "StreamLastKnownLocations")
 
     async def engine_control(self, vin, isStart: bool, duration: int):
         stub = InvocationServiceStub(self.channel)
@@ -279,10 +298,9 @@ class VehicleAPI(VehicleBaseAPI):
         stub = CarPreferencesStub(self.channel)
         req = GetPreferencesReq(vin=vin)
         metadata: list = [("vin", vin)]
-        res: GetPreferencesResp = GetPreferencesResp()
-        for res in stub.GetPreferences(req, metadata=metadata, timeout=TIMEOUT.seconds):
-            _LOGGER.debug(res)
-            break
+        res = first_message(
+            stub.GetPreferences(req, metadata=metadata, timeout=TIMEOUT.seconds), "GetPreferences")
+        _LOGGER.debug(res)
         return res
 
     async def update_car_preference(self, vin: str, nickname: str):
@@ -305,7 +323,9 @@ class Vehicle(object):
 
         self.series_name = ""
         self.model_name = ""
-        self.car_locked = False
+        # None until the car reports it: a default of False showed "unlocked"
+        # whenever the first exterior read failed.
+        self.car_locked = None
         self.distance_to_empty = 0  # 续航公里
         self.tail_gate_open = False
         self.rear_right_door_open = False
@@ -316,7 +336,9 @@ class Vehicle(object):
         self.sunroof_open = False
         self.engine_running = False
         self.engine_remote_running = False
-        self.odo_meter = 0
+        # None until read: the sensor is total_increasing, so a 0 would be
+        # recorded as a meter reset.
+        self.odo_meter = None
         self.front_left_window_open = False
         self.front_right_window_open = False
         self.rear_left_window_open = False
@@ -376,7 +398,6 @@ class Vehicle(object):
         self._cache_timestamp[source] = dt.now(timezone.utc)
         self._last_successful_update = dt.now(timezone.utc)
         self._data_source_status[source] = True
-        self._consecutive_failures = 0
         _LOGGER.debug(f"Cached {source} data for VIN {self.vin}")
     
     def _restore_from_cache(self, source: str) -> bool:
@@ -414,7 +435,7 @@ class Vehicle(object):
         if self._consecutive_failures == 0:
             return "Connected"
         elif self._consecutive_failures < 3:
-            failed_sources = [k for k, v in self._data_source_status.items() if not v]
+            failed_sources = [s for s in HEALTH_SOURCES if not self._data_source_status[s]]
             return f"Degraded ({len(failed_sources)} sources failed)"
         else:
             return f"Disconnected ({self._consecutive_failures} failures)"
@@ -427,9 +448,13 @@ class Vehicle(object):
     async def _parse_exterior(self):
         try:
             exterior_resp: GetExteriorResp = await self._api.get_exterior(self.vin)
-            exterior_status: ExteriorStatus = exterior_resp.data
+            exterior_status: ExteriorStatus = require_field(exterior_resp, "data", "GetExterior")
             _LOGGER.debug(exterior_status)
-            
+            if exterior_status.central_lock == LockStatus.LOCK_STATUS_UNSPECIFIED:
+                # Every real report names the lock state. Without it the whole
+                # payload is defaults and would read as "unlocked, all closed".
+                raise VolvoEmptyResponseError("GetExterior: central lock status unspecified")
+
             # Build data dict before setting attributes
             data = {
                 "car_locked": exterior_status.central_lock == LockStatus.LOCK_STATUS_LOCKED,
@@ -472,12 +497,15 @@ class Vehicle(object):
             # Try to restore from cache
             if not self._restore_from_cache("exterior"):
                 _LOGGER.warning(f"No cache available for exterior data on VIN {self.vin}")
+                # Past the cache window the lock state is not known; report
+                # unknown rather than keep showing an old "locked".
+                self.car_locked = None
             return
 
     async def _parse_health(self):
         try:
             health_resp: GetHealthResp = await self._api.get_health(self.vin)
-            health_status: HealthStatus = health_resp.data
+            health_status: HealthStatus = require_field(health_resp, "data", "GetHealth")
 
             # Build data dict
             data = {
@@ -510,7 +538,7 @@ class Vehicle(object):
     async def _parse_fuel(self):
         try:
             fuel_resp: GetFuelResp = await self._api.get_fuel_status(self.vin)
-            fuel_data = fuel_resp.data
+            fuel_data = require_field(fuel_resp, "data", "GetFuel")
             _LOGGER.debug(fuel_data)
             
             # Build data dict
@@ -537,9 +565,11 @@ class Vehicle(object):
     async def _parse_odometer(self):
         try:
             odometer_resp: GetOdometerResp = await self._api.get_odometer(self.vin)
-            odometer_data = odometer_resp.data
+            odometer_data = require_field(odometer_resp, "data", "GetOdometer")
             _LOGGER.debug(odometer_data)
-            
+            if odometer_data.odometerMeters <= 0:
+                raise VolvoEmptyResponseError("GetOdometer: odometer is 0")
+
             # Build data dict
             data = {
                 "odo_meter": odometer_data.odometerMeters / 1000,
@@ -562,7 +592,7 @@ class Vehicle(object):
     async def _parse_availability(self):
         try:
             availability_resp: GetAvailabilityResp = await self._api.get_availability(self.vin)
-            availability_data = availability_resp.data
+            availability_data = require_field(availability_resp, "data", "GetAvailability")
             _LOGGER.debug(availability_data)
             
             # Build data dict
@@ -590,7 +620,9 @@ class Vehicle(object):
     async def _parse_location(self):
         try:
             location_resp: StreamLastKnownLocationsResp = await self._api.get_location(self.vin)
-            
+            if location_resp.latitude == 0 and location_resp.longitude == 0:
+                raise VolvoEmptyResponseError("StreamLastKnownLocations: position is 0,0")
+
             # Build data dict
             data = {
                 "position": {
@@ -693,6 +725,17 @@ class Vehicle(object):
                 tasks.append(task)
         for task in tasks:
             _LOGGER.debug(task.result())
+
+        # Each parser catches its own errors, so count this poll's failures
+        # here; connection_status otherwise stays "Connected" through them.
+        failed = [s for s in HEALTH_SOURCES if not self._data_source_status[s]]
+        if failed:
+            self._consecutive_failures += 1
+            _LOGGER.warning(
+                "VIN %s: %d data source(s) failed this poll (%s), keeping last known values",
+                self.vin, len(failed), ", ".join(failed))
+        else:
+            self._consecutive_failures = 0
 
     async def lock_window(self):
         await self._api.window_control(self.vin, invocationControlType.CLOSE)
